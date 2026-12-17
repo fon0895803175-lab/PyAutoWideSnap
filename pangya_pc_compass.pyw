@@ -97,7 +97,7 @@ class PangYaPCCompass:
 
         # State
         self.angle_deg = 0.0
-        self.compass_size = 380
+        self.compass_size = 420
         self.center_offset_x = 0.0
         self.center_offset_y = 0.0
         self.is_locked = False
@@ -113,8 +113,8 @@ class PangYaPCCompass:
         self._win_start_x = 0
         self._win_start_y = 0
 
-        # Initial position near right-middle wind dial
-        self.root.geometry("+940+240")
+        # Initial position near right-side wind dial
+        self.root.geometry("+920+220")
 
         # Main container
         self.container = tk.Frame(self.root, bg=self.transparent_color)
@@ -353,40 +353,36 @@ class PangYaPCCompass:
         self.root.update()
 
     def _score_circle_candidate(self, x_c: float, y_c: float, radius: float, circularity: float, w: int, h: int) -> float:
-        """Score a detected circle across the entire screen so wind gauge rings rank highest."""
-        # Ideal wind dial radius relative to screen size (works whether game is fullscreen or windowed)
+        """Score a detected circle across the screen to lock onto the wind gauge ring cleanly."""
         ref_dim = max(1.0, float(min(w, h)))
         rel_r = radius / ref_dim
-        size_score = 1.0 - min(1.0, abs(rel_r - 0.11) / 0.14)
-
-        # Slightly favor non-tiny, non-huge circles
-        area_bonus = min(20.0, (radius / 6.0))
-        return (circularity * 110.0) + (size_score * 35.0) + area_bonus
+        size_score = 1.0 - min(1.0, abs(rel_r - 0.115) / 0.12)
+        area_bonus = min(18.0, (radius / 7.0))
+        return (circularity * 115.0) + (size_score * 35.0) + area_bonus
 
     def _detect_circle_full_screen(self, bgr: np.ndarray, offset_x: int, offset_y: int):
-        """Scan the entire captured screen for circular wind rings."""
+        """Scan screen for circular wind gauge rings and average tightly clustered centers."""
         h, w = bgr.shape[:2]
-        min_r = max(28, int(min(w, h) * 0.045))
-        max_r = max(min_r + 24, int(min(w, h) * 0.28))
+        min_r = max(32, int(min(w, h) * 0.055))
+        max_r = max(min_r + 24, int(min(w, h) * 0.24))
 
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (7, 7), 1.5)
-        edges = cv2.Canny(blurred, 45, 135)
+        edges = cv2.Canny(blurred, 50, 140)
         edges = cv2.dilate(edges, np.ones((2, 2), np.uint8), iterations=1)
 
         candidates = []
 
-        # 1. Contour circularity scan across the full screen
         contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if area < 700:
+            if area < 850:
                 continue
             peri = cv2.arcLength(cnt, True)
             if peri <= 1e-3:
                 continue
             circularity = 4.0 * math.pi * area / (peri * peri)
-            if circularity < 0.56:
+            if circularity < 0.62:
                 continue
             (x_c, y_c), radius = cv2.minEnclosingCircle(cnt)
             if not (min_r <= radius <= max_r):
@@ -394,21 +390,20 @@ class PangYaPCCompass:
             score = self._score_circle_candidate(float(x_c), float(y_c), float(radius), circularity, w, h)
             candidates.append((score, offset_x + float(x_c), offset_y + float(y_c), float(radius)))
 
-        # 2. HoughCircles scan across the full screen
         circles = cv2.HoughCircles(
             blurred,
             cv2.HOUGH_GRADIENT,
             dp=1.2,
-            minDist=40,
-            param1=95,
-            param2=26,
+            minDist=45,
+            param1=100,
+            param2=28,
             minRadius=min_r,
             maxRadius=max_r,
         )
         if circles is not None and len(circles[0]) > 0:
             for c in circles[0]:
                 cx_l, cy_l, r_d = float(c[0]), float(c[1]), float(c[2])
-                score = self._score_circle_candidate(cx_l, cy_l, r_d, 0.72, w, h)
+                score = self._score_circle_candidate(cx_l, cy_l, r_d, 0.74, w, h)
                 candidates.append((score, offset_x + cx_l, offset_y + cy_l, r_d))
 
         if not candidates:
@@ -416,10 +411,22 @@ class PangYaPCCompass:
 
         candidates.sort(key=lambda item: item[0], reverse=True)
         _, best_x, best_y, best_r = candidates[0]
+
+        cluster = [
+            item for item in candidates
+            if math.hypot(item[1] - best_x, item[2] - best_y) <= 18.0
+        ]
+        if len(cluster) > 1:
+            total_w = sum(max(1.0, item[0]) for item in cluster)
+            avg_x = sum(item[1] * max(1.0, item[0]) for item in cluster) / total_w
+            avg_y = sum(item[2] * max(1.0, item[0]) for item in cluster) / total_w
+            avg_r = sum(item[3] * max(1.0, item[0]) for item in cluster) / total_w
+            return avg_x, avg_y, avg_r
+
         return best_x, best_y, best_r
 
     def auto_snap_wind_circle(self) -> None:
-        """Hide overlay cleanly, capture full screen, detect circle anywhere, and snap onto it."""
+        """Hide overlay cleanly, capture screen, detect circle, and snap onto it."""
         if self._snapping:
             return
         self._snapping = True
@@ -458,9 +465,9 @@ class PangYaPCCompass:
         else:
             target_cx, target_cy, target_r = found
 
-        margin = 34.0
-        desired_size = int(round((target_r + margin) * 2.15))
-        desired_size = max(320, min(680, desired_size))
+        margin = 42.0
+        desired_size = int(round((target_r + margin) * 2.25))
+        desired_size = max(380, min(720, desired_size))
         self.compass_size = desired_size
         self.canvas.config(width=self.compass_size, height=self.compass_size)
 
@@ -514,7 +521,7 @@ class PangYaPCCompass:
             self.collapse_btn.config(text="ย่อ")
 
     def resize_compass(self, delta: int) -> None:
-        self.compass_size = max(280, min(720, self.compass_size + delta))
+        self.compass_size = max(300, min(780, self.compass_size + delta))
         self.canvas.config(width=self.compass_size, height=self.compass_size)
         self.draw_compass()
 
@@ -528,20 +535,25 @@ class PangYaPCCompass:
         h = float(self.compass_size)
         cx = (w / 2.0) + self.center_offset_x
         cy = (h / 2.0) + self.center_offset_y
-        margin = 34.0
-        r = max(60.0, min(cx, cy, w - cx, h - cy) - margin)
+        margin = 42.0
+        r = max(65.0, min(cx, cy, w - cx, h - cy) - margin)
         return cx, cy, r
 
-    def _draw_crisp_label(self, x: float, y: float, text: str, fg: str, font_spec) -> None:
+    def _draw_crisp_label(self, x: float, y: float, text: str, fg: str, font_spec, pill_r: float) -> None:
+        # Balanced bold label: subtle dark badge + thin black outline + single crisp bold text layer
+        self.canvas.create_oval(
+            x - pill_r,
+            y - pill_r,
+            x + pill_r,
+            y + pill_r,
+            fill="#020617",
+            outline="#000000",
+            width=1,
+        )
         outline_col = "#000000"
-        for ox, oy in (
-            (-2, 0), (2, 0), (0, -2), (0, 2),
-            (-1.5, -1.5), (1.5, -1.5), (-1.5, 1.5), (1.5, 1.5),
-            (-1, 0), (1, 0), (0, -1), (0, 1),
-        ):
+        for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             self.canvas.create_text(x + ox, y + oy, text=text, fill=outline_col, font=font_spec)
-        for ox, oy in ((0, 0), (0.6, 0), (-0.6, 0), (0, 0.4)):
-            self.canvas.create_text(x + ox, y + oy, text=text, fill=fg, font=font_spec)
+        self.canvas.create_text(x, y, text=text, fill=fg, font=font_spec)
 
     def draw_compass(self) -> None:
         self.canvas.delete("all")
@@ -564,15 +576,15 @@ class PangYaPCCompass:
             sin_a = math.sin(rad)
 
             if deg % 90 == 0:
-                tick_len = 16
+                tick_len = 17
                 tick_color = "#ffe600"
-                tick_w = 2
+                tick_w = 2.5
             elif deg % 10 == 0:
-                tick_len = 12
+                tick_len = 13
                 tick_color = "#00ff88"
                 tick_w = 2
             elif deg % 5 == 0:
-                tick_len = 7
+                tick_len = 8
                 tick_color = "#ffffff"
                 tick_w = 2
             else:
@@ -589,19 +601,22 @@ class PangYaPCCompass:
             if deg % 5 == 0:
                 is_cardinal = (deg % 90 == 0)
                 is_ten = (deg % 10 == 0)
-                label_r = r + 20 if is_ten else r + 18
+                label_r = r + 24 if is_ten else r + 21
                 lx = cx + cos_a * label_r
                 ly = cy + sin_a * label_r
                 if is_cardinal:
                     lbl_color = "#ffe600"
-                    font_spec = ("Segoe UI Black", 10, "bold")
+                    font_spec = ("Segoe UI", 10, "bold")
+                    pill_r = 12.0
                 elif is_ten:
                     lbl_color = "#ffffff"
-                    font_spec = ("Segoe UI Black", 9, "bold")
+                    font_spec = ("Segoe UI", 9, "bold")
+                    pill_r = 11.0
                 else:
                     lbl_color = "#7df9ff"
-                    font_spec = ("Segoe UI Black", 8, "bold")
-                self._draw_crisp_label(lx, ly, str(deg), lbl_color, font_spec)
+                    font_spec = ("Segoe UI", 8, "bold")
+                    pill_r = 10.0
+                self._draw_crisp_label(lx, ly, str(deg), lbl_color, font_spec, pill_r)
 
         self.canvas.create_line(cx - r, cy, cx + r, cy, fill="#ff2a55", width=1.5)
         self.canvas.create_line(cx, cy - r, cx, cy + r, fill="#ff2a55", width=1.5)
