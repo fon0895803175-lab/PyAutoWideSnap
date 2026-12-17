@@ -97,7 +97,7 @@ class PangYaPCCompass:
 
         # State
         self.angle_deg = 0.0
-        self.compass_size = 420
+        self.compass_size = 470
         self.center_offset_x = 0.0
         self.center_offset_y = 0.0
         self.is_locked = False
@@ -114,7 +114,7 @@ class PangYaPCCompass:
         self._win_start_y = 0
 
         # Initial position near right-side wind dial
-        self.root.geometry("+920+220")
+        self.root.geometry("+900+200")
 
         # Main container
         self.container = tk.Frame(self.root, bg=self.transparent_color)
@@ -465,9 +465,9 @@ class PangYaPCCompass:
         else:
             target_cx, target_cy, target_r = found
 
-        margin = 42.0
-        desired_size = int(round((target_r + margin) * 2.25))
-        desired_size = max(380, min(720, desired_size))
+        margin = 54.0
+        desired_size = int(round((target_r + margin) * 2.3))
+        desired_size = max(440, min(820, desired_size))
         self.compass_size = desired_size
         self.canvas.config(width=self.compass_size, height=self.compass_size)
 
@@ -521,7 +521,7 @@ class PangYaPCCompass:
             self.collapse_btn.config(text="ย่อ")
 
     def resize_compass(self, delta: int) -> None:
-        self.compass_size = max(300, min(780, self.compass_size + delta))
+        self.compass_size = max(350, min(860, self.compass_size + delta))
         self.canvas.config(width=self.compass_size, height=self.compass_size)
         self.draw_compass()
 
@@ -535,23 +535,17 @@ class PangYaPCCompass:
         h = float(self.compass_size)
         cx = (w / 2.0) + self.center_offset_x
         cy = (h / 2.0) + self.center_offset_y
-        margin = 42.0
+        margin = 54.0
         r = max(65.0, min(cx, cy, w - cx, h - cy) - margin)
         return cx, cy, r
 
-    def _draw_crisp_label(self, x: float, y: float, text: str, fg: str, font_spec, pill_r: float) -> None:
-        # Balanced bold label: subtle dark badge + thin black outline + single crisp bold text layer
-        self.canvas.create_oval(
-            x - pill_r,
-            y - pill_r,
-            x + pill_r,
-            y + pill_r,
-            fill="#020617",
-            outline="#000000",
-            width=1,
-        )
+    def _draw_crisp_label(self, x: float, y: float, text: str, fg: str, font_spec) -> None:
+        # No background badge behind number; crisp black halo around bold text for clear contrast
         outline_col = "#000000"
-        for ox, oy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        for ox, oy in (
+            (-1.5, 0), (1.5, 0), (0, -1.5), (0, 1.5),
+            (-1, -1), (1, -1), (-1, 1), (1, 1),
+        ):
             self.canvas.create_text(x + ox, y + oy, text=text, fill=outline_col, font=font_spec)
         self.canvas.create_text(x, y, text=text, fill=fg, font=font_spec)
 
@@ -559,7 +553,7 @@ class PangYaPCCompass:
         self.canvas.delete("all")
         cx, cy, r = self._geometry()
 
-        # Pure see-through circle outline
+        # Compass circle outline (#00ff88)
         self.canvas.create_oval(
             cx - r,
             cy - r,
@@ -570,22 +564,27 @@ class PangYaPCCompass:
             width=2,
         )
 
+        # Standard palette & staggered radii:
+        # - 90 deg: yellow (#ffe600) tick & label, longest tick, far outer ring
+        # - 10 deg: bright green (#00ff88) tick, pure white (#ffffff) label, outer ring (farther from circle)
+        # - 5 deg: bright ice-cyan (#7df9ff) tick & label, inner ring (closer to circle)
+        # - 1 deg: vivid orange (#ff8c00) fine tick
         for deg in range(360):
             rad = math.radians(deg - 90.0)
             cos_a = math.cos(rad)
             sin_a = math.sin(rad)
 
             if deg % 90 == 0:
-                tick_len = 17
+                tick_len = 18
                 tick_color = "#ffe600"
-                tick_w = 2.5
+                tick_w = 3
             elif deg % 10 == 0:
-                tick_len = 13
+                tick_len = 14
                 tick_color = "#00ff88"
                 tick_w = 2
             elif deg % 5 == 0:
                 tick_len = 8
-                tick_color = "#ffffff"
+                tick_color = "#7df9ff"
                 tick_w = 2
             else:
                 tick_len = 4
@@ -601,22 +600,23 @@ class PangYaPCCompass:
             if deg % 5 == 0:
                 is_cardinal = (deg % 90 == 0)
                 is_ten = (deg % 10 == 0)
-                label_r = r + 24 if is_ten else r + 21
+                if is_cardinal:
+                    label_r = r + 33
+                    lbl_color = "#ffe600"
+                    font_spec = ("Segoe UI", 11, "bold")
+                elif is_ten:
+                    # Principal 10-degree numbers farther out from the circle
+                    label_r = r + 31
+                    lbl_color = "#ffffff"
+                    font_spec = ("Segoe UI", 11, "bold")
+                else:
+                    # 5-degree numbers closer to the circle
+                    label_r = r + 15
+                    lbl_color = "#7df9ff"
+                    font_spec = ("Segoe UI", 10, "bold")
                 lx = cx + cos_a * label_r
                 ly = cy + sin_a * label_r
-                if is_cardinal:
-                    lbl_color = "#ffe600"
-                    font_spec = ("Segoe UI", 10, "bold")
-                    pill_r = 12.0
-                elif is_ten:
-                    lbl_color = "#ffffff"
-                    font_spec = ("Segoe UI", 9, "bold")
-                    pill_r = 11.0
-                else:
-                    lbl_color = "#7df9ff"
-                    font_spec = ("Segoe UI", 8, "bold")
-                    pill_r = 10.0
-                self._draw_crisp_label(lx, ly, str(deg), lbl_color, font_spec, pill_r)
+                self._draw_crisp_label(lx, ly, str(deg), lbl_color, font_spec)
 
         self.canvas.create_line(cx - r, cy, cx + r, cy, fill="#ff2a55", width=1.5)
         self.canvas.create_line(cx, cy - r, cx, cy + r, fill="#ff2a55", width=1.5)
