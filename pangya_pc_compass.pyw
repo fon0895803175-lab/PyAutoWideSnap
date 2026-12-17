@@ -2,7 +2,6 @@ import math
 import os
 import sys
 import tkinter as tk
-from tkinter import messagebox
 
 import cv2
 import mss
@@ -88,7 +87,7 @@ class PangYaPCCompass:
         except tk.TclError:
             pass
 
-        # Transparent key color for Windows overlay
+        # Pure transparent key color for see-through overlay
         self.transparent_color = "#010203"
         self.root.configure(bg=self.transparent_color)
         try:
@@ -98,7 +97,7 @@ class PangYaPCCompass:
 
         # State
         self.angle_deg = 0.0
-        self.compass_size = 560
+        self.compass_size = 380
         self.center_offset_x = 0.0
         self.center_offset_y = 0.0
         self.is_locked = False
@@ -106,6 +105,7 @@ class PangYaPCCompass:
         self.numpad_open = False
         self.numpad_buffer = ""
         self.fresh_input = True
+        self._snapping = False
 
         # Drag state
         self._drag_start_x = 0
@@ -113,8 +113,8 @@ class PangYaPCCompass:
         self._win_start_x = 0
         self._win_start_y = 0
 
-        # Position near top-right initially
-        self.root.geometry("+760+30")
+        # Initial position near right-middle wind dial
+        self.root.geometry("+940+240")
 
         # Main container
         self.container = tk.Frame(self.root, bg=self.transparent_color)
@@ -215,7 +215,7 @@ class PangYaPCCompass:
         self.body = tk.Frame(self.container, bg=self.transparent_color)
         self.body.pack()
 
-        # Crosshair & Protractor Canvas
+        # Crosshair & Protractor Canvas (see-through inside)
         self.canvas = tk.Canvas(
             self.body,
             width=self.compass_size,
@@ -335,15 +335,102 @@ class PangYaPCCompass:
 
         self.draw_compass()
 
-    def auto_snap_wind_circle(self) -> None:
-        """Hide overlay briefly, capture bottom-right wind gauge region, detect circle, and snap onto it."""
-        self.snap_btn.config(text="⏳ กำลังจับ...", bg="#d97706")
+    def _hide_overlay_for_capture(self) -> None:
+        try:
+            self.root.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
         self.root.withdraw()
-        self.root.update_idletasks()
-        self.root.after(120, self._perform_capture_and_snap)
+        self.root.update()
+
+    def _show_overlay_after_capture(self) -> None:
+        self.root.deiconify()
+        try:
+            self.root.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+        self.root.attributes("-topmost", True)
+        self.root.update()
+
+    def _score_circle_candidate(self, x_c: float, y_c: float, radius: float, circularity: float, w: int, h: int) -> float:
+        """Score a detected circle across the entire screen so wind gauge rings rank highest."""
+        # Ideal wind dial radius relative to screen size (works whether game is fullscreen or windowed)
+        ref_dim = max(1.0, float(min(w, h)))
+        rel_r = radius / ref_dim
+        size_score = 1.0 - min(1.0, abs(rel_r - 0.11) / 0.14)
+
+        # Slightly favor non-tiny, non-huge circles
+        area_bonus = min(20.0, (radius / 6.0))
+        return (circularity * 110.0) + (size_score * 35.0) + area_bonus
+
+    def _detect_circle_full_screen(self, bgr: np.ndarray, offset_x: int, offset_y: int):
+        """Scan the entire captured screen for circular wind rings."""
+        h, w = bgr.shape[:2]
+        min_r = max(28, int(min(w, h) * 0.045))
+        max_r = max(min_r + 24, int(min(w, h) * 0.28))
+
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        blurred = cv2.GaussianBlur(gray, (7, 7), 1.5)
+        edges = cv2.Canny(blurred, 45, 135)
+        edges = cv2.dilate(edges, np.ones((2, 2), np.uint8), iterations=1)
+
+        candidates = []
+
+        # 1. Contour circularity scan across the full screen
+        contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area < 700:
+                continue
+            peri = cv2.arcLength(cnt, True)
+            if peri <= 1e-3:
+                continue
+            circularity = 4.0 * math.pi * area / (peri * peri)
+            if circularity < 0.56:
+                continue
+            (x_c, y_c), radius = cv2.minEnclosingCircle(cnt)
+            if not (min_r <= radius <= max_r):
+                continue
+            score = self._score_circle_candidate(float(x_c), float(y_c), float(radius), circularity, w, h)
+            candidates.append((score, offset_x + float(x_c), offset_y + float(y_c), float(radius)))
+
+        # 2. HoughCircles scan across the full screen
+        circles = cv2.HoughCircles(
+            blurred,
+            cv2.HOUGH_GRADIENT,
+            dp=1.2,
+            minDist=40,
+            param1=95,
+            param2=26,
+            minRadius=min_r,
+            maxRadius=max_r,
+        )
+        if circles is not None and len(circles[0]) > 0:
+            for c in circles[0]:
+                cx_l, cy_l, r_d = float(c[0]), float(c[1]), float(c[2])
+                score = self._score_circle_candidate(cx_l, cy_l, r_d, 0.72, w, h)
+                candidates.append((score, offset_x + cx_l, offset_y + cy_l, r_d))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, best_x, best_y, best_r = candidates[0]
+        return best_x, best_y, best_r
+
+    def auto_snap_wind_circle(self) -> None:
+        """Hide overlay cleanly, capture full screen, detect circle anywhere, and snap onto it."""
+        if self._snapping:
+            return
+        self._snapping = True
+        self.snap_btn.config(text="⏳ กำลังสแกน...", bg="#d97706")
+        self._hide_overlay_for_capture()
+        self.root.after(250, self._perform_capture_and_snap)
 
     def _perform_capture_and_snap(self) -> None:
         found = None
+        mon_left, mon_top, mon_w, mon_h = 0, 0, 1280, 720
+
         try:
             with mss.mss() as sct:
                 mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
@@ -352,67 +439,28 @@ class PangYaPCCompass:
                 mon_w = mon["width"]
                 mon_h = mon["height"]
 
-                roi_w = int(mon_w * 0.35)
-                roi_h = int(mon_h * 0.40)
-                roi_left = mon_left + (mon_w - roi_w)
-                roi_top = mon_top + (mon_h - roi_h)
-
                 region = {
-                    "left": roi_left,
-                    "top": roi_top,
-                    "width": roi_w,
-                    "height": roi_h,
+                    "left": mon_left,
+                    "top": mon_top,
+                    "width": mon_w,
+                    "height": mon_h,
                 }
                 raw = np.array(sct.grab(region))
                 bgr = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
-                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-                blurred = cv2.GaussianBlur(gray, (9, 9), 2)
-
-                min_r = max(25, int(min(roi_w, roi_h) * 0.08))
-                max_r = max(min_r + 20, int(min(roi_w, roi_h) * 0.35))
-
-                circles = cv2.HoughCircles(
-                    blurred,
-                    cv2.HOUGH_GRADIENT,
-                    dp=1.2,
-                    minDist=40,
-                    param1=100,
-                    param2=32,
-                    minRadius=min_r,
-                    maxRadius=max_r,
-                )
-
-                if circles is not None and len(circles[0]) > 0:
-                    best_score = -1e18
-                    best_circle = None
-                    for c in circles[0]:
-                        cx_local, cy_local, r_det = float(c[0]), float(c[1]), float(c[2])
-                        score = (cx_local * 1.2 + cy_local * 1.4) + (r_det * 0.5)
-                        if score > best_score:
-                            best_score = score
-                            best_circle = (cx_local + roi_left, cy_local + roi_top, r_det)
-                    found = best_circle
-        except Exception as exc:
-            self.root.deiconify()
-            self.snap_btn.config(text="🎯 จับวงลม", bg="#059669")
-            messagebox.showwarning("จับวงลมไม่สำเร็จ", f"เกิดข้อผิดพลาดในการจับภาพ:\n{exc}")
-            return
-
-        self.root.deiconify()
-        self.snap_btn.config(text="🎯 จับวงลม", bg="#059669")
+                found = self._detect_circle_full_screen(bgr, mon_left, mon_top)
+        except Exception:
+            found = None
 
         if found is None:
-            messagebox.showinfo(
-                "ไม่พบวงกลมลม",
-                "ไม่พบวงกลมลมมุมขวาล่างอัตโนมัติ\nสามารถลากหน้าต่างและใช้ปุ่ม - / + กับ ← ↑ ↓ → ปรับเองได้เลยครับ",
-            )
-            return
-
-        target_cx, target_cy, target_r = found
+            target_cx = mon_left + int(mon_w * 0.855)
+            target_cy = mon_top + int(mon_h * 0.50)
+            target_r = max(65.0, min(mon_w, mon_h) * 0.115)
+        else:
+            target_cx, target_cy, target_r = found
 
         margin = 34.0
-        desired_size = int(round((target_r + margin) * 2.2))
-        desired_size = max(320, min(820, desired_size))
+        desired_size = int(round((target_r + margin) * 2.15))
+        desired_size = max(320, min(680, desired_size))
         self.compass_size = desired_size
         self.canvas.config(width=self.compass_size, height=self.compass_size)
 
@@ -428,6 +476,9 @@ class PangYaPCCompass:
 
         self.root.geometry(f"+{win_x}+{win_y}")
         self.draw_compass()
+        self._show_overlay_after_capture()
+        self.snap_btn.config(text="🎯 จับวงลม", bg="#059669")
+        self._snapping = False
 
     def _start_drag(self, event: tk.Event) -> None:
         if self.is_locked:
@@ -463,7 +514,7 @@ class PangYaPCCompass:
             self.collapse_btn.config(text="ย่อ")
 
     def resize_compass(self, delta: int) -> None:
-        self.compass_size = max(280, min(860, self.compass_size + delta))
+        self.compass_size = max(280, min(720, self.compass_size + delta))
         self.canvas.config(width=self.compass_size, height=self.compass_size)
         self.draw_compass()
 
@@ -496,13 +547,13 @@ class PangYaPCCompass:
         self.canvas.delete("all")
         cx, cy, r = self._geometry()
 
+        # Pure see-through circle outline
         self.canvas.create_oval(
             cx - r,
             cy - r,
             cx + r,
             cy + r,
-            fill="#020304",
-            stipple="gray12",
+            fill="",
             outline="#00ff88",
             width=2,
         )
